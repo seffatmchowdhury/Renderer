@@ -1,0 +1,14 @@
+name: shp-render
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - numpy>=1.26
+  - pyogrio>=0.7          # fast GDAL/OGR vector reader (Fiona replacement)
+  - gdal>=3.8             # pinned for the ogr/gdal CLI tools; pyogrio pulls it anyway
+  - shapely>=2.0          # used only as a vectorised WKB -> GeoJSON converter
+  - rasterio>=1.3         # polygon/line rasterizer (GDAL burn algorithm, C speed)
+  - pillow>=10.0          # supersampled canvas + 24-bit BMP writer
+  - pyarrow>=14           # zero-copy attribute columns out of pyogrio
+  - geopandas>=0.14       # layer inspection / ground-truthing, not on the hot path
+  - tqdm                  # progress bars in the CLI

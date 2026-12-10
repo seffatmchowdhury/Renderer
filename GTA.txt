@@ -1,0 +1,9 @@
+parameter,value,reasoning
+central meridian,−79.0,"the longitude of Toronto's CBD. The extent runs ~−80.5 (Niagara) to ~−78.0 (Kawartha), so this sits centrally and minimises convergence distortion at both ends"
+standard parallel 1,43.0,Hamilton/Niagara latitude (43.25) — the southern limit
+standard parallel 2,45.0,Kawartha Lakes latitude (44.6) plus margin
+latitude of origin,44.0,"midpoint of the standard parallels, so the false origin is centred"
+
+python json_contours_to_shp.py --src D:\DATA\CA\CADASTRAL\TORONTO_ON_CA_CONTOURS --out D:\DATA\CA\DEV\tiles_shp --bbox -54989 -48520 -5989 -13520 --tiling 7x5 --scan-only tiles_index.json
+
+BBOX = (-12989.0+3000, -13520.0+500, -5989.0-1000, -6520.0-3500)
