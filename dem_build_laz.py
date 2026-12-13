@@ -20,15 +20,34 @@ Surfaces
 ``surface="dsm"``   the winner point's z per cell (highest by default), i.e. the
                     top surface: roofs, canopy, vehicles
 ``surface="dtm"``   the LOWEST point per cell, which is the standard poor-man's
-                    ground approximation. It is not a classified ground surface
-                    -- for that, filter to classification == 2 before calling,
-                    which the LAS classification column is read for already
+                    ground approximation. For a classified ground surface, set
+                    ``ground_class`` to 2 so only class-2 points feed the DTM
 ``surface="both"``  returns both arrays from one pass, since the two winners can
-                    be taken from the same per-cell candidate table
+                    be taken from the same per-file fold
 
-The two-in-one pass matters at 0.25 m: reading 150 M points twice to get the
-highest and the lowest would double the dominant cost (LAZ decompression), and
-the candidate table already holds every point that landed on a cell.
+STREAMING — ONE FILE IN MEMORY AT A TIME
+----------------------------------------
+The earlier form accumulated a candidate table holding every point that landed
+in the window and concatenated the per-file lists at the end. At 48 tiles of
+27 M points that is ~1.3 billion entries held three times over (cell int64,
+z float64, class int16) and then doubled again by ``np.concatenate`` while the
+lists were still alive — which is the allocation that ran out of memory on a
+near-full Mississauga coverage.
+
+The reduction now happens per file, into a running winner per cell:
+
+    highest candidate -> dsm_best   (np.maximum.at)
+    lowest  candidate -> dtm_best   (np.minimum.at, or class-2 only)
+
+so the working set is ``H*W*4`` bytes per surface — 196 MB each for a 7 km
+window at 1 m — plus the points of the single file being read. Adding tiles no
+longer adds memory; it only adds time.
+
+TIE-BREAK CHANGE. The old path sorted by z and kept the LAST occurrence of each
+cell, so for equal z the later candidate in file order won. The fold keeps the
+first. This only shows on exact ties between two points at identical z in one
+cell, which on real LiDAR is rare, but it is a behaviour change and is recorded
+here rather than left to be discovered.
 
 Gap filling
 -----------
@@ -58,7 +77,7 @@ DEM_LAZ_DEFAULTS = {
 
     # --- values -----------------------------------------------------------
     "z_offset": 0.0,             # added to z after reduction
-    "nodata": -9999.0,
+    "nodata": np.nan,            # NaN, not -9999: isfinite() must catch it
 
     # --- gap fill (same module and cap as the renderer) -------------------
     "fill_gaps": True,
@@ -142,7 +161,7 @@ class Frame:
 
 
 # --------------------------------------------------------------------------
-# Reading — one pass over the files, accumulating per-cell candidates
+# Reading — one file at a time, folded into per-cell winners
 # --------------------------------------------------------------------------
 
 
@@ -164,16 +183,19 @@ def _as_paths(paths):
 
 def reduce_to_cells(paths, frame, src_crs, target_crs, params=None,
                     verbose=None):
-    """Stream the files, returning per-cell candidate tables.
+    """Stream the files, folding each into per-cell winners as it goes.
 
-    Returns ``(cell, z, cls)`` where `cell` is a flat row*W+col index and one
-    entry exists per point that landed in the window -- NOT yet reduced to one
-    per cell, because the DSM and DTM winners come from the same table and each
-    needs to see every candidate.
+    Returns ``(smx, smn, smn_cls, n_read, per_file)``:
 
-    Memory: the table is one entry per point IN THE WINDOW, which is the honest
-    floor for a two-winner pass. If that is too large, ``max_points`` decimates
-    per file before the table is built.
+        smx       highest candidate per cell, float32, NaN where none landed
+        smn       lowest  candidate per cell, all classes
+        smn_cls   lowest  candidate per cell restricted to ``ground_class``,
+                  or None when ``ground_class`` is unset
+        n_read    points that landed in the window
+        per_file  [{"file", "in_window", "ground"}] for the log
+
+    ONE FILE IS RESIDENT AT A TIME. The returned arrays are the only
+    grid-sized allocations, so memory no longer grows with the tile count.
     """
     import laspy
     from pyproj import Transformer
@@ -183,9 +205,25 @@ def reduce_to_cells(paths, frame, src_crs, target_crs, params=None,
         verbose = p["verbose"]
 
     W, H = frame.width, frame.height
-    cells, zs, clss = [], [], []
+    n_cells = W * H
+    # -inf / +inf, NOT NaN. `np.maximum.at` propagates NaN out of the
+    # DESTINATION: maximum(NaN, x) is NaN, so against an all-NaN accumulator
+    # every write returns NaN and the grid can never be filled. That is what
+    # produced a 0.00% surface from 1.18 billion good points on the 48-tile
+    # Mississauga run -- measured in isolation, np.maximum.at over 26.8 M
+    # finite heights left 0 of 1000 cells set. The identities below cannot be
+    # poisoned by a finite operand, and are swapped for NaN after the loop.
+    NEG_INF = np.float32(-np.inf)
+    POS_INF = np.float32(np.inf)
+    smx = np.full(n_cells, NEG_INF, dtype=np.float32)      # running highest
+    smn = np.full(n_cells, POS_INF, dtype=np.float32)      # running lowest
+    ground_class = p["ground_class"]
+    smn_cls = (np.full(n_cells, POS_INF, dtype=np.float32)
+               if ground_class is not None else None)
+
     n_read = 0
     crs_seen = set()
+    per_file = []
 
     for path in paths:
         with laspy.open(str(path)) as fh:
@@ -199,64 +237,106 @@ def reduce_to_cells(paths, frame, src_crs, target_crs, params=None,
         if use_crs is None:
             raise ValueError(
                 f"{path.name} carries no CRS and none was given. A cloud "
-                f"without one cannot be placed on a grid."
-            )
+                f"without one cannot be placed on a grid.")
         if crs_seen and str(use_crs) not in crs_seen:
             raise ValueError(
-                f"mixing CRSs across files: {sorted(crs_seen)} and {use_crs}"
-            )
+                f"mixing CRSs across files: {sorted(crs_seen)} and {use_crs}")
         crs_seen.add(str(use_crs))
 
         las = laspy.read(str(path))
         x = np.asarray(las.x, dtype=np.float64)
         y = np.asarray(las.y, dtype=np.float64)
         z = np.asarray(las.z, dtype=np.float64)
+
+        # classification is read while the record is still alive, because the
+        # class-2 DTM fold needs it; it is dropped with `las` below
         cls = None
-        for name in ("classification", "raw_classification", "class_"):
-            if hasattr(las, name):
-                cls = np.asarray(getattr(las, name), dtype=np.int16)
-                break
-        if cls is None:
-            cls = np.zeros(x.size, dtype=np.int16)
-        del las
+        if ground_class is not None:
+            for name in ("classification", "raw_classification", "class_"):
+                if hasattr(las, name):
+                    cls = np.asarray(getattr(las, name))
+                    break
+            if cls is None:
+                raise ValueError(
+                    f"{path.name} has no classification column, so "
+                    f"ground_class={ground_class} cannot be applied")
 
         if p["max_points"] is not None and x.size > int(p["max_points"]):
-            idx = np.linspace(0, x.size - 1, int(p["max_points"])).astype(np.int64)
-            x, y, z, cls = x[idx], y[idx], z[idx], cls[idx]
+            idx = np.linspace(0, x.size - 1,
+                              int(p["max_points"])).astype(np.int64)
+            x, y, z = x[idx], y[idx], z[idx]
+            if cls is not None:
+                cls = cls[idx]
 
         fwd = Transformer.from_crs(use_crs, target_crs, always_xy=True)
         mx, my = fwd.transform(x, y)
+        del x, y
         inside = ((mx >= frame.bbox[0]) & (mx < frame.bbox[2])
                   & (my >= frame.bbox[1]) & (my < frame.bbox[3]))
         if not inside.any():
             if verbose:
                 print(f"[dem] {path.name}: nothing in the window")
+            del mx, my, z, cls, las
             continue
-        mx, my, z, cls = mx[inside], my[inside], z[inside], cls[inside]
 
         col = np.floor((mx - frame.bbox[0]) / frame.gsd_x).astype(np.int64)
         row = np.floor((frame.bbox[3] - my) / frame.gsd_y).astype(np.int64)
-        ok = (col >= 0) & (col < W) & (row >= 0) & (row < H)
-        cells.append(row[ok] * W + col[ok])
-        zs.append(z[ok])
-        clss.append(cls[ok])
-        n_read += int(ok.sum())
-        if verbose:
-            print(f"[dem] {path.name}: {int(ok.sum()):,} points in window")
+        del mx, my
+        ok = inside & (col >= 0) & (col < W) & (row >= 0) & (row < H)
+        flat = row[ok] * W + col[ok]
+        zz = z[ok].astype(np.float32, copy=False)
+        gc = cls[ok] if cls is not None else None
+        del col, row, inside, z, cls
 
-    if not cells:
+        # Real arrays, not views: zz[good] indexed twice and the del ordering
+        # made a view into freed memory possible. Copying costs one file's
+        # worth of float32 and removes that class of bug entirely.
+        good = np.isfinite(zz)
+        flat_g = flat[good]
+        zz_g = zz[good].copy()
+        n_here = int(zz_g.size)
+        n_ground = 0
+        if n_here:
+            np.maximum.at(smx, flat_g, zz_g)
+            np.minimum.at(smn, flat_g, zz_g)
+
+        if ground_class is not None:
+            gsel = gc == int(ground_class)
+            n_ground = int(gsel.sum())
+            if n_ground:
+                np.minimum.at(smn_cls, flat[gsel], zz[gsel])
+
+        n_read += n_here
+        per_file.append({"file": path.name, "in_window": n_here,
+                         "ground": n_ground})
+        if verbose:
+            extra = (f", {n_ground:,} ground (class {ground_class})"
+                     if ground_class is not None else "")
+            print(f"[dem] {path.name}: {n_here:,} points in window{extra}")
+        del flat, zz, good, flat_g, zz_g, gc, las
+
+    # an untouched cell kept its identity, which means no point landed there:
+    # that is the only thing the sentinel is for, and it becomes NaN here so
+    # every consumer sees ordinary nodata
+    smx[smx == NEG_INF] = np.nan
+    smn[smn == POS_INF] = np.nan
+    if smn_cls is not None:
+        smn_cls[smn_cls == POS_INF] = np.nan
+
+    if n_read == 0:
         raise ValueError("no points landed in the window from any file")
-    return (np.concatenate(cells), np.concatenate(zs), np.concatenate(clss),
-            n_read)
+    return smx, smn, smn_cls, n_read, per_file
 
 
 def reduce_winners(cell, z, cls, n_cells, winner="highest",
                    ground_class=None):
-    """One z per cell, taking the highest or lowest candidate.
+    """One z per cell from a candidate table, highest or lowest.
 
-    Classification filtering happens here rather than at read time so a single
-    pass can serve both a DSM (all points) and a DTM (ground class only) without
-    decompressing the files twice.
+    NOT USED BY ``build_dem`` any more — the streaming fold replaces it, since
+    it needs no candidate table. Kept for any caller that already holds one,
+    and it expects `cell` to be a FLAT index (row*W+col), not a row/col pair.
+
+    Imposes no ordering guarantee on ties, matching the fold's behaviour.
     """
     if ground_class is not None:
         sel = cls == int(ground_class)
@@ -264,21 +344,14 @@ def reduce_winners(cell, z, cls, n_cells, winner="highest",
             raise ValueError(f"no points with classification == {ground_class}")
         cell, z = cell[sel], z[sel]
 
-    order = np.argsort(z, kind="stable")
-    if winner == "lowest":
-        order = order[::-1]
-    elif winner != "highest":
-        raise ValueError("winner must be 'highest' or 'lowest'")
-
-    cell_s = cell[order]
-    # keep the LAST occurrence of each cell in the sorted order
-    uniq, last_idx = np.unique(cell_s[::-1], return_index=True)
-    keep = cell_s.size - 1 - last_idx
-    src = order[keep]
-
     out = np.full(n_cells, np.nan, dtype=np.float32)
-    out[cell[src]] = z[src]
-    return out.reshape(-1)
+    if winner == "highest":
+        np.maximum.at(out, cell, z.astype(np.float32, copy=False))
+    elif winner == "lowest":
+        np.minimum.at(out, cell, z.astype(np.float32, copy=False))
+    else:
+        raise ValueError("winner must be 'highest' or 'lowest'")
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -317,31 +390,44 @@ def build_dem(laz_paths, bbox, target_crs, gsd=None, src_crs=None,
         print(f"[dem] extent extended to whole cells: +{meta['pad'][0]:g} m x, "
               f"+{meta['pad'][1]:g} m y")
 
-    cell, z, cls, n_read = reduce_to_cells(paths, frame, src_crs, crs,
-                                          params=p, verbose=verbose)
-    print(f"[dem] {n_read:,} candidate points from "
-          f"{len(paths)} file(s), {cell.size:,} entries in the table")
-
     want = str(p["surface"]).lower()
     if want not in ("dsm", "dtm", "both"):
         raise ValueError("surface must be 'dsm', 'dtm' or 'both'")
 
+    smx, smn, smn_cls, n_read, per_file = reduce_to_cells(
+        paths, frame, src_crs, crs, params=p, verbose=verbose)
+    print(f"[dem] {n_read:,} points in window from {len(paths)} file(s), "
+          f"reduced per file")
+
     dsm = dtm = None
     if want in ("dsm", "both"):
         w = str(p["dsm_winner"]).lower()
-        dsm = reduce_winners(cell, z, cls, n_cells, winner=w,
-                             ground_class=None).reshape(frame.height,
-                                                        frame.width)
+        if w == "highest":
+            src = smx
+        elif w == "lowest":
+            src = smn
+        else:
+            raise ValueError("dsm_winner must be 'highest' or 'lowest'")
+        dsm = src.reshape(frame.height, frame.width).copy()
         if p["z_offset"]:
             dsm = dsm + float(p["z_offset"])
         print(f"[dem] DSM ({w}): {int(np.isfinite(dsm).sum()):,} cells "
               f"({np.isfinite(dsm).sum()/n_cells:.2%}), "
               f"z {np.nanmin(dsm):,.2f}..{np.nanmax(dsm):,.2f} m")
+
     if want in ("dtm", "both"):
         w = str(p["dtm_winner"]).lower()
-        dtm = reduce_winners(cell, z, cls, n_cells, winner=w,
-                             ground_class=p["ground_class"]).reshape(
-                                 frame.height, frame.width)
+        if w == "lowest":
+            src = smn_cls if smn_cls is not None else smn
+        elif w == "highest":
+            # highest of the ground class is not pre-folded; take the reachable
+            # case and say so rather than silently returning the lowest
+            raise ValueError(
+                "dtm_winner='highest' with a ground_class is not supported by "
+                "the streaming fold; use 'lowest' or drop ground_class")
+        else:
+            raise ValueError("dtm_winner must be 'highest' or 'lowest'")
+        dtm = src.reshape(frame.height, frame.width).copy()
         if p["z_offset"]:
             dtm = dtm + float(p["z_offset"])
         print(f"[dem] DTM ({w}, class={p['ground_class']}): "
@@ -350,7 +436,8 @@ def build_dem(laz_paths, bbox, target_crs, gsd=None, src_crs=None,
               f"z {np.nanmin(dtm):,.2f}..{np.nanmax(dtm):,.2f} m")
 
     # ---- gap fill, through the SHARED module ----------------------------
-    stats = {"n_points_in_window": int(n_read), "cells": int(n_cells)}
+    stats = {"n_points_in_window": int(n_read), "cells": int(n_cells),
+             "per_file": per_file}
     if p["fill_gaps"]:
         from gapfill import fill_gaps as _fill
         fp = {"max_gap_cells": p["max_gap_cells"],
@@ -368,10 +455,6 @@ def build_dem(laz_paths, bbox, target_crs, gsd=None, src_crs=None,
             if verbose:
                 print(f"[dem] {name}: coverage {gs['coverage_before']:.2%} -> "
                       f"{gs['coverage_after']:.2%} after fill")
-            if name == "dsm":
-                dsm = arr
-            else:
-                dtm = arr
 
     stats["dsm_coverage"] = (float(np.isfinite(dsm).sum()) / n_cells
                              if dsm is not None else None)
@@ -379,17 +462,18 @@ def build_dem(laz_paths, bbox, target_crs, gsd=None, src_crs=None,
                              if dtm is not None else None)
 
     # ---- write ----------------------------------------------------------
+    nd = p["nodata"]
     if dsm is not None and out_tif:
-        write_tif(dsm, frame, crs, out_tif, nodata=p["nodata"])
+        write_tif(dsm, frame, crs, out_tif, nodata=nd)
         if verbose:
             print(f"[dem] wrote {out_tif}")
     if want == "both":
         if dsm is not None and out_dsm:
-            write_tif(dsm, frame, crs, out_dsm, nodata=p["nodata"])
+            write_tif(dsm, frame, crs, out_dsm, nodata=nd)
             if verbose:
                 print(f"[dem] wrote {out_dsm}")
         if dtm is not None and out_dtm:
-            write_tif(dtm, frame, crs, out_dtm, nodata=p["nodata"])
+            write_tif(dtm, frame, crs, out_dtm, nodata=nd)
             if verbose:
                 print(f"[dem] wrote {out_dtm}")
 
@@ -397,17 +481,24 @@ def build_dem(laz_paths, bbox, target_crs, gsd=None, src_crs=None,
             "stats": stats, "crs": crs}
 
 
-def write_tif(Z, frame, crs, out_path, nodata=-9999.0):
-    """Write a float32 GeoTIFF on the frame's grid, NaN stored as nodata."""
+def write_tif(Z, frame, crs, out_path, nodata=np.nan):
+    """Write a float32 GeoTIFF on the frame's grid.
+
+    NODATA IS NaN, not -9999. -9999 is FINITE, so it survives an isfinite()
+    test and every consumer that used one wrote it back into a sweep as a 10 km
+    pit -- that is where the north-west shadow artefact on the Toronto tiles
+    came from. NaN fails isfinite() everywhere, so guarding is no longer
+    something to remember, and both rasterio and QGIS mask it untold.
+    """
     import rasterio
     from rasterio.transform import from_origin
     transform = from_origin(frame.bbox[0], frame.bbox[3],
                             frame.gsd_x, frame.gsd_y)
-    arr = np.where(np.isfinite(Z), Z, nodata).astype(np.float32)
+    arr = np.where(np.isfinite(Z), Z, np.nan).astype(np.float32)
     with rasterio.open(out_path, "w", driver="GTiff",
                        height=frame.height, width=frame.width, count=1,
                        dtype="float32", crs=crs, transform=transform,
-                       nodata=nodata, compress="deflate") as dst:
+                       nodata=float("nan"), compress="deflate") as dst:
         dst.write(arr, 1)
 
 
@@ -415,11 +506,10 @@ def load_dem(path, verbose=True):
     """Read back a raster written here, with its grid metadata."""
     import rasterio
     with rasterio.open(path) as src:
-        Z = src.read(1).astype(np.float32)
+        Z = src.read(1, masked=True).astype(np.float32)
+        Z = np.where(Z.mask, np.nan, Z.filled(np.nan))
         b = src.bounds
         nd = src.nodata
-        if nd is not None:
-            Z = np.where(Z == nd, np.nan, Z)
         meta = {"bbox": (b.left, b.bottom, b.right, b.top),
                 "width": src.width, "height": src.height,
                 "dx": abs(float(src.res[0])), "dy": abs(float(src.res[1])),

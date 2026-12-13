@@ -642,8 +642,25 @@ def build_built_dem(dsm_paths, dtm_paths, target_crs, bbox, gsd=None,
         # trees, cars, hedges -- and taking the DTM there achieves that while
         # leaving the terrain in place.
         z = np.where(np.isfinite(z_dtm), z_dtm, np.nan).astype(np.float64)
-        takes_dsm = mask & np.isfinite(abg) & np.isfinite(z_dtm)
-        z[takes_dsm] = (z_dtm[takes_dsm] + abg[takes_dsm])
+
+        # Inside a footprint, take the DSM DIRECTLY wherever it exists.
+        #
+        # Measured on the Mississauga 2025 tile: of 8,684,415 footprint cells,
+        # only 1,334,129 had a finite DTM under them, because the DTM is
+        # INTERPOLATED terrain under a building and the gap fill declines some
+        # of it. The earlier condition required `np.isfinite(z_dtm)` as well as
+        # a finite abg, so 7.35 million roof cells -- present and correct in the
+        # DSM -- were discarded, and QGIS then reported nodata over 85% of every
+        # footprint.
+        #
+        # `z_dsm` and `z_dtm + abg` are the same number wherever both are
+        # valid, because abg is DEFINED as z_dsm - z_dtm. So taking z_dsm here
+        # is a strict extension, not a different method: it recovers exactly the
+        # cells where the interpolated ground is missing and the measured roof
+        # is not. Requiring a DTM under a footprint was requiring a value that
+        # was never observed.
+        takes_dsm = mask & np.isfinite(z_dsm)
+        z[takes_dsm] = z_dsm[takes_dsm]
         if p["min_height_m"] > 0:
             # a roof cell whose abg is below the floor is a clipped fragment;
             # fall back to the ground surface there rather than to the fragment
@@ -737,9 +754,15 @@ def build_built_dem(dsm_paths, dtm_paths, target_crs, bbox, gsd=None,
         stats["footprint_layers"] = getattr(rasterize_footprints,
                                             "last_report", None)
 
+    # NODATA IS NaN, not -9999. -9999 is FINITE, so it survives an isfinite()
+    # test, and every consumer that used one was writing it back into a sweep
+    # as a 10 km pit -- that is where the north-west shadow artefact on the
+    # Toronto tiles came from. NaN fails isfinite() everywhere, so a guard is
+    # no longer something to remember. The tif's nodata tag is set to NaN too,
+    # so QGIS and rasterio both mask it without being told.
     meta_out = {"bbox": meta["bbox"], "width": meta["width"],
                 "height": meta["height"], "dx": meta["dx"], "dy": meta["dy"],
-                "nodata": -9999.0}
+                "nodata": float("nan")}
     meta_full = {**meta_out, "crs": crs.to_string(), "params": dict(p),
                  "stats": stats, "tiles_dsm": rep_dsm, "tiles_dtm": rep_dtm}
 
